@@ -27,20 +27,47 @@ const getMsal = () => {
   return msalPromise;
 };
 
+// MSAL v4 는 localStorage 의 로그인 정보를 '브라우저를 닫으면 지워지는 쿠키'의 키로 암호화해서,
+// 브라우저를 껐다 켜면 계정·토큰이 사라진다. 또 SPA 의 refresh token 은 24시간이면 끝난다.
+// 그래서 로그인한 Microsoft 계정 주소를 따로 기억해 두고, 그럴 때 ssoSilent(보이지 않는 창,
+// Microsoft 사이트에 남은 로그인 상태 사용)로 팝업 없이 다시 연결한다.
+const HINT_KEY = 'onenote_login_hint';
+const loadHint = () => { try { return localStorage.getItem(HINT_KEY) || ''; } catch { return ''; } };
+const saveHint = (account) => { try { if (account?.username) localStorage.setItem(HINT_KEY, account.username); } catch { /* 저장 못 해도 괜찮음 */ } };
+
+let ssoPromise = null;
+// 조용히 다시 로그인. 여러 곳에서 동시에 불러도 보이지 않는 창은 하나만 연다
+const silentReconnect = async (msal) => {
+  const loginHint = loadHint();
+  if (!loginHint) return null;
+  if (!ssoPromise) {
+    ssoPromise = msal.ssoSilent({ scopes: SCOPES, loginHint })
+      .then((res) => { msal.setActiveAccount(res.account); saveHint(res.account); return res; })
+      .catch((e) => { console.warn('OneNote 조용한 재연결 실패:', e?.errorCode || e?.message); return null; })
+      .finally(() => { setTimeout(() => { ssoPromise = null; }, 0); });
+  }
+  return ssoPromise;
+};
+
 export const getSignedInAccount = async () => {
   const msal = await getMsal();
-  return msal.getAllAccounts()[0] || null;
+  const account = msal.getAllAccounts()[0];
+  if (account) { saveHint(account); return account; }
+  return (await silentReconnect(msal))?.account || null;
 };
 
 export const signInMicrosoft = async () => {
   const msal = await getMsal();
   const result = await msal.loginPopup({ scopes: SCOPES, prompt: 'select_account' });
+  msal.setActiveAccount(result.account);
+  saveHint(result.account);
   return result.account;
 };
 
 export const signOutMicrosoft = async () => {
   const msal = await getMsal();
   const account = msal.getAllAccounts()[0];
+  try { localStorage.removeItem(HINT_KEY); } catch { /* 괜찮음 */ }
   if (account) await msal.clearCache({ account });
 };
 
@@ -56,14 +83,18 @@ const needLoginError = () => {
 const getToken = async () => {
   const msal = await getMsal();
   const account = msal.getAllAccounts()[0];
-  if (!account) throw needLoginError();
-  try {
-    const res = await msal.acquireTokenSilent({ scopes: SCOPES, account });
-    return res.accessToken;
-  } catch (e) {
-    if (e instanceof InteractionRequiredAuthError) throw needLoginError();
-    throw e;
+  if (account) {
+    try {
+      const res = await msal.acquireTokenSilent({ scopes: SCOPES, account });
+      return res.accessToken;
+    } catch (e) {
+      // 만료(InteractionRequired)나 보이지 않는 창 시간 초과면 아래에서 한 번 더 조용히 시도
+      if (!(e instanceof InteractionRequiredAuthError) && !/timeout|timed_out/i.test(e?.errorCode || '')) throw e;
+    }
   }
+  const res = await silentReconnect(msal);
+  if (res?.accessToken) return res.accessToken;
+  throw needLoginError();
 };
 
 const graphFetch = async (url, asText = false, attempt = 0) => {
